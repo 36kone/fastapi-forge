@@ -1,110 +1,44 @@
-from collections.abc import AsyncIterator, Iterator
+"""Test infrastructure backed by isolated PostgreSQL and Redis containers."""
+
 import os
+from collections.abc import Iterator
 
-from fastapi.testclient import TestClient
 import pytest
-import pytest_asyncio
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
-from sqlalchemy.pool import NullPool
-
-from app import models as _models  # noqa: F401
-from app.core.cache import init_cache
-from app.db import database
-from app.db.database import Base
-from app.main import app
-from tests.seed import ADMIN_EMAIL, ADMIN_PASSWORD, seed_db
-
-API_PREFIX = "/api/core/v1"
-EXTRA_SCHEMAS = ("auth",)
+from fastapi.testclient import TestClient
 
 
-def _async_database_url(url: str) -> str:
-    if url.startswith("postgresql+asyncpg://"):
-        return url
-    if url.startswith("postgresql+psycopg2://"):
-        return url.replace("postgresql+psycopg2://", "postgresql+asyncpg://", 1)
-    if url.startswith("postgresql://"):
-        return url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return url
-
-
-@pytest.fixture(scope="session")
-def database_url() -> Iterator[str]:
-    external = os.getenv("TEST_DATABASE_URL")
-    if external:
-        yield _async_database_url(external)
-        return
-
+def pytest_configure(config: pytest.Config) -> None:
+    """Start test dependencies before application settings are imported."""
     from testcontainers.postgres import PostgresContainer
+    from testcontainers.redis import RedisContainer
 
-    with PostgresContainer("postgres:16-alpine") as postgres:
-        yield _async_database_url(postgres.get_connection_url())
+    postgres = PostgresContainer("postgres:18-alpine", driver="asyncpg")
+    redis = RedisContainer("redis:8-alpine")
+    postgres.start()
+    redis.start()
 
-
-@pytest_asyncio.fixture(scope="session")
-async def test_engine(database_url: str) -> AsyncIterator[AsyncEngine]:
-    engine = create_async_engine(database_url, poolclass=NullPool)
-
-    async with engine.begin() as connection:
-        for schema in EXTRA_SCHEMAS:
-            await connection.execute(text(f"CREATE SCHEMA IF NOT EXISTS {schema}"))
-        await connection.run_sync(Base.metadata.create_all)
-
-    database.AsyncSessionLocal.configure(bind=engine)
-
-    yield engine
-
-    async with engine.begin() as connection:
-        for table in Base.metadata.tables.values():
-            name = f'"{table.schema}"."{table.name}"' if table.schema else f'"{table.name}"'
-            await connection.execute(text(f"DROP TABLE IF EXISTS {name} CASCADE"))
-    await engine.dispose()
-
-
-async def _truncate_all_tables(engine: AsyncEngine) -> None:
-    tables = ", ".join(
-        f'"{table.schema}"."{table.name}"' if table.schema else f'"{table.name}"'
-        for table in Base.metadata.tables.values()
+    os.environ["DATABASE_URL"] = postgres.get_connection_url()
+    os.environ["REDIS_URL"] = (
+        f"redis://{redis.get_container_host_ip()}:{redis.get_exposed_port(6379)}/0"
     )
-    async with engine.begin() as connection:
-        await connection.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    os.environ["SECRET_KEY"] = "test-secret-key-that-is-at-least-32-bytes"
+    os.environ["ALGORITHM"] = "HS256"
+    os.environ["ACCESS_TOKEN_EXPIRE"] = "60"
+    config._postgres_container = postgres  # type: ignore[attr-defined]
+    config._redis_container = redis  # type: ignore[attr-defined]
 
 
-@pytest_asyncio.fixture
-async def db_session(test_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
-    await _truncate_all_tables(test_engine)
-    session_factory = async_sessionmaker(test_engine, expire_on_commit=False)
-
-    async with session_factory() as db:
-        await seed_db(db)
-        yield db
+def pytest_unconfigure(config: pytest.Config) -> None:
+    for name in ("_redis_container", "_postgres_container"):
+        container = getattr(config, name, None)
+        if container is not None:
+            container.stop()
 
 
 @pytest.fixture
-def client(db_session: AsyncSession) -> Iterator[TestClient]:
-    init_cache()
-    yield TestClient(app)
+def client() -> Iterator[TestClient]:
+    # Imports happen after pytest_configure has supplied the container URLs.
+    from app.main import app
 
-
-@pytest.fixture(autouse=True)
-def _no_external_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _noop(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr("app.dependencies.email_sender.EmailSender.send_email", _noop)
-
-
-@pytest.fixture
-def auth_headers(client: TestClient) -> dict[str, str]:
-    response = client.post(
-        f"{API_PREFIX}/auth/login",
-        data={"username": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
-    )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+    with TestClient(app) as test_client:
+        yield test_client

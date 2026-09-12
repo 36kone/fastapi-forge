@@ -10,7 +10,6 @@ Usage
 
 Use this repository as a starting point for a new project:
 
-git clone <repository-url> my-project
-cd my-project
+git clone my-project cd my-project
 
 Then adapt the structure and configuration according to the project's needs.
